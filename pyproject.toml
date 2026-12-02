@@ -2,4 +2,10 @@
 name = "assignment"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "dotenv",
+    "langchain-agents",
+    "langchain-agents-middleware",
+    "langsmith",
+    "python-dotenv>=1.2.4",
+]

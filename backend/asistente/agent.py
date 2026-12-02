@@ -1,28 +1,29 @@
-"""El agente, en dos versiones: la v1 (la de siempre) y la v2 (la candidata).
+"""Agente de orientación de ISUR Atiende para objetos perdidos.
 
-Es el archivo que la documentación de LangGraph llama agent.py: el que
-arma el agente. No sabe nada de la web ni de la API: solo lo arma.
+Este archivo construye las dos versiones del agente. La v1 es la versión
+base y la v2 es la candidata que se compara con ella en las evaluaciones.
 
-La v2 sale de lo que vimos en las trazas y en las evaluaciones:
+La v2 incorpora dos tipos de ajustes:
 
-    1. Instrucciones más precisas: cómo citar y qué decir cuando no
-       encuentra algo (las fallas de honestidad y de cita de la clase 3).
-    2. Barandas (middleware) para producción: ocultar correos, un tope de
-       llamadas al modelo, reintentos de herramientas y un modelo de
-       respaldo.
+    1. Instrucciones más precisas para citar el procedimiento, responder
+       sobre los plazos y derivar a una asesora cuando falte información.
+    2. Barandas adicionales para reintentar la lectura del procedimiento
+       y usar un modelo de respaldo si falla el principal.
 
-De acá salen:
-    - agente y agente_v2: las dos versiones SIN memoria. Las usan
-      langgraph.json y los pasos de la práctica.
-    - armar_agente(version, checkpointer): para que la API arme la versión
-      que le pidan, con su propia memoria en SQLite.
+La API y los scripts de evaluación usan responder(). LangGraph Studio
+carga su agente desde asistente/studio.py. Si otro punto de entrada
+necesita memoria conversacional, puede pasar un checkpointer a
+armar_agente(). El registro operativo de objetos perdidos se maneja
+por separado en los módulos de la API y SQLite.
 
 Concepto del sílabo: optimización continua a partir de trazas y
-métricas de producción (Módulo 3, Semana 4).
+métricas de producción (Módulo 3, semana 4).
 """
 
 import os
-import sys
+import re
+from functools import lru_cache
+from uuid import UUID
 
 from dotenv import load_dotenv
 from langchain.agents import create_agent
@@ -33,91 +34,143 @@ from langchain.agents.middleware import (
     ToolRetryMiddleware,
 )
 
-from asistente.utils.tools import HERRAMIENTAS
+from asistente.utils.tools import consultar_procedimiento
 
 load_dotenv()
 
-# Gemini hace los embeddings del RAG (documentos.py); Anthropic es el
-# modelo que contesta.
-for clave in ("GOOGLE_API_KEY", "ANTHROPIC_API_KEY"):
-    if not os.getenv(clave):
-        print(f"Falta {clave} en el .env")
-        sys.exit(1)
+# Configura los modelos en .env con el formato proveedor:modelo.
+# El respaldo predeterminado es otro modelo de Google. Para cubrir una
+# caída de todo el proveedor, configura un modelo de otro proveedor.
+MODELO = os.getenv("MODELO", "google_genai:gemini-2.5-flash")
+MODELO_RESPALDO = os.getenv(
+    "MODELO_RESPALDO",
+    "google_genai:gemini-2.5-flash-lite",
+).strip()
 
-# El modelo que contesta: Claude Sonnet 5.5. Es el único lugar donde
-# aparece: la API, las evaluaciones y los pasos lo importan.
-MODELO = "claude-sonnet-5-5"
-PROVEEDOR = "anthropic"
-# El plan B de la v2, en OTRO proveedor: si Anthropic se cae, contesta Gemini.
-MODELO_RESPALDO = "google_genai:gemini-3.5-flash"
+CORREO = re.compile(
+    r"[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+",
+    re.IGNORECASE,
+)
 
 
-# --- Versión 1: la que está en producción desde la clase 1 ------------
+# Versión 1: instrucciones de base.
 INSTRUCCIONES = (
-    "Sos el asistente del Módulo 3 del curso de AI Agent Building. "
-    "Atendés a alumnos con dudas sobre fechas, contenidos y el "
-    "assignment. Para fechas usá el calendario; para todo lo demás, "
-    "buscá en los documentos y citá el archivo entre corchetes. "
-    "Límites: no inventes datos que no estén en los documentos; si no "
-    "lo encontrás, decilo y sugerí consultar al docente. No hagas el "
-    "assignment por el alumno: orientalo. Contestá en tres líneas "
-    "como máximo."
+    "Eres el asistente de orientación de ISUR Atiende para objetos perdidos. "
+    "Ayuda a los alumnos a saber cómo avisar que encontraron un objeto, "
+    "reportar una pérdida y seguir el procedimiento de recuperación. "
+    "Antes de responder sobre el trámite, usa consultar_procedimiento. "
+    "Si tu respuesta se basa en el documento, cita [procedimiento.md]. "
+    "Si falta información para responder, indica que deben consultar "
+    "con una asesora de ISUR Atiende. "
+    "No confirmes coincidencias, no reveles datos reservados, "
+    "no afirmes que registraste un trámite y no autorices retiros. "
+    "Responde en español y en un máximo de tres líneas."
 )
 
 
-# --- Versión 2: la candidata -------------------------------------------
-INSTRUCCIONES_V2 = (
-    "Sos el asistente del Módulo 3 del curso de AI Agent Building. "
-    "Atendés a alumnos con dudas sobre fechas, contenidos y el "
-    "assignment.\n"
-    "Cómo trabajar:\n"
-    "- Fechas: usá buscar_fecha y, si preguntan cuánto falta, "
-    "contar_dias.\n"
-    "- Todo lo demás: usá buscar_en_documentos ANTES de contestar.\n"
-    "- Terminá cada respuesta con la fuente entre corchetes, con el "
-    "nombre exacto del archivo, por ejemplo [silabo-modulo-3.md].\n"
-    "- Si los fragmentos no tienen el dato, contestá exactamente: "
-    "«No lo encontré en los documentos del curso; consultalo con el "
-    "docente.» No completes con lo que sabés de otros cursos.\n"
-    "- No hagas el assignment por el alumno: orientalo.\n"
-    "- Como máximo tres líneas."
+# Versión 2: conserva las instrucciones de base y precisa los casos ambiguos.
+INSTRUCCIONES_V2 = INSTRUCCIONES + (
+    "\nIndicaciones adicionales:\n"
+    "- Si preguntan por una fecha, distingue la fecha de corte académico "
+    "del retiro y del seguimiento, que carecen de plazo propio.\n"
+    "- En el corte, la asesora puede prorrogar la custodia de un objeto "
+    "con una solicitud en revisión o un retiro autorizado. La decisión "
+    "depende del tiempo transcurrido desde la solicitud o la autorización. "
+    "No inventes fechas ni un número fijo de días para conceder la prórroga.\n"
+    "- Si el documento no contiene el dato, responde: «No encontré esa "
+    "información en el procedimiento. Consulta con una asesora de "
+    "ISUR Atiende».\n"
+    "- Si la consulta es ajena al trámite, indica que está fuera del "
+    "alcance de la orientación sobre objetos perdidos."
 )
 
-# Las barandas, en el orden en que actúan. Cada una resuelve un problema
-# que vimos en las clases anteriores.
-BARANDAS = [
-    # Datos personales: los correos se reemplazan antes de llegar al
-    # modelo y a las trazas.
-    PIIMiddleware("email", strategy="redact", apply_to_input=True),
-    # Costo y bucles: como máximo 5 llamadas al modelo por pregunta. Si
-    # se pasa, termina con un aviso en vez de una excepción.
-    ModelCallLimitMiddleware(run_limit=5, exit_behavior="end"),
-    # APIs inestables (como un 503 de Gemini): si una herramienta falla,
-    # reintenta dos veces. Si sigue fallando, le avisa al modelo.
-    ToolRetryMiddleware(max_retries=2, initial_delay=0.5, on_failure="continue"),
-    # Caídas del proveedor: si el modelo principal falla, usa este.
-    ModelFallbackMiddleware(MODELO_RESPALDO),
-]
+
+def ocultar_correos(texto: str) -> str:
+    """Reemplaza las direcciones de correo que aparecen en el texto."""
+    return CORREO.sub("[correo oculto]", texto)
+
+
+def barandas(version: str, limite: int = 5, *, respaldo: bool = True):
+    """Configura las medidas de protección para cada versión."""
+    reglas = [
+        # Refuerza el enmascarado de correos en la entrada y la salida.
+        # responder() también limpia la pregunta antes de iniciar la traza.
+        PIIMiddleware(
+            "email",
+            strategy="redact",
+            apply_to_input=True,
+            apply_to_output=True,
+        ),
+        # Limita las llamadas al modelo para controlar el costo y los bucles.
+        ModelCallLimitMiddleware(run_limit=limite, exit_behavior="end"),
+    ]
+
+    if version == "v2":
+        # La herramienta solo lee el procedimiento. Si ocurre un error de
+        # lectura, hace hasta dos reintentos. Si persiste, informa al modelo.
+        reglas.append(
+            ToolRetryMiddleware(
+                max_retries=2,
+                initial_delay=0.5,
+                max_delay=2,
+                retry_on=(OSError,),
+                on_failure="continue",
+            )
+        )
+
+        # El respaldo es opcional. El script de pruebas puede desactivarlo.
+        if respaldo and MODELO_RESPALDO and MODELO_RESPALDO != MODELO:
+            reglas.append(ModelFallbackMiddleware(MODELO_RESPALDO))
+
+    return reglas
 
 
 def armar_agente(version: str = "v1", checkpointer=None):
-    """Arma la versión pedida del agente ("v1" o "v2")."""
-    if version == "v2":
-        return create_agent(
-            f"{PROVEEDOR}:{MODELO}",
-            tools=HERRAMIENTAS,
-            system_prompt=INSTRUCCIONES_V2,
-            middleware=BARANDAS,
-            checkpointer=checkpointer,
-        )
+    """Construye la versión solicitada, con memoria opcional."""
+    if version not in {"v1", "v2"}:
+        raise ValueError(f"Versión de agente inválida: {version!r}. Usa v1 o v2.")
+
+    instrucciones = INSTRUCCIONES_V2 if version == "v2" else INSTRUCCIONES
+
     return create_agent(
-        f"{PROVEEDOR}:{MODELO}",
-        tools=HERRAMIENTAS,
-        system_prompt=INSTRUCCIONES,
+        MODELO,
+        tools=[consultar_procedimiento],
+        system_prompt=instrucciones,
+        middleware=barandas(version),
         checkpointer=checkpointer,
     )
 
 
-# Las dos versiones sin memoria: para langgraph.json y los pasos.
-agente = armar_agente("v1")
-agente_v2 = armar_agente("v2")
+@lru_cache(maxsize=2)
+def _agente_de_orientacion(version: str):
+    """Reutiliza un agente sin memoria por cada versión."""
+    return armar_agente(version)
+
+
+def responder(pregunta: str, version: str, run_id: UUID | None = None) -> dict:
+    """Responde una consulta y devuelve el texto y las herramientas usadas."""
+    config = {
+        "run_name": "orientacion-isur",
+        "tags": ["isur", version],
+        "metadata": {"version": version},
+        "recursion_limit": 12,
+    }
+    if run_id is not None:
+        config["run_id"] = run_id
+
+    resultado = _agente_de_orientacion(version).invoke(
+        {"messages": [{"role": "user", "content": ocultar_correos(pregunta)}]},
+        config=config,
+    )
+    mensajes = resultado["messages"]
+
+    herramientas = [
+        llamada["name"]
+        for mensaje in mensajes
+        for llamada in getattr(mensaje, "tool_calls", [])
+    ]
+
+    return {
+        "respuesta": ocultar_correos(mensajes[-1].text),
+        "herramientas": herramientas,
+    }
